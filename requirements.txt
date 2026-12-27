@@ -1,2 +1,4 @@
 PySide6-Essentials>=6.6
+av>=12
+numpy
 opencv-python-headless>=4.8

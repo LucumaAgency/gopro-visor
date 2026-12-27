@@ -5,8 +5,8 @@ Uso:  python visor.py                    imagen y control por USB
 """
 import argparse
 import json
-import os
 import queue
+import socket
 import sys
 import threading
 import time
@@ -14,10 +14,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-# Debe definirse antes de importar cv2: reduce el retraso del stream.
-os.environ.setdefault("OPENCV_FFMPEG_CAPTURE_OPTIONS", "fflags;nobuffer|flags;low_delay")
-
-import cv2
+import av
 from PySide6.QtCore import QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QImage, QKeySequence, QPainter, QPen, QShortcut
 from PySide6.QtWidgets import (QApplication, QHBoxLayout, QInputDialog, QLabel, QMainWindow,
@@ -47,6 +44,66 @@ def anotar(texto):
         pass
 
 
+class VideoTS:
+    """Saca el video de un MPEG-TS sin analizar antes la señal, para que abra al instante."""
+
+    CODECS = {0x1B: "h264", 0x24: "hevc"}
+
+    def __init__(self):
+        self.pid_pmt = self.pid_video = self.codec = None
+
+    def cuadros(self, datos):
+        carga = bytearray()
+        for i in range(0, len(datos) - 187, 188):
+            p = datos[i:i + 188]
+            if p[0] != 0x47:
+                continue
+            inicio, pid, control = p[1] & 0x40, (p[1] & 0x1F) << 8 | p[2], p[3] >> 4 & 3
+            if not control & 1:
+                continue
+            d = p[5 + p[4]:] if control & 2 else p[4:]
+            if not d:
+                continue
+            if pid == 0 and inicio:
+                self._pat(d[1 + d[0]:])
+            elif pid == self.pid_pmt and inicio:
+                self._pmt(d[1 + d[0]:])
+            elif pid == self.pid_video:
+                if inicio and d[:3] == b"\0\0\1" and len(d) > 8:
+                    d = d[9 + d[8]:]
+                carga += d
+        if not carga:
+            return
+        for paquete in self.codec.parse(bytes(carga)):
+            try:
+                for cuadro in self.codec.decode(paquete):
+                    yield cuadro.to_ndarray(format="bgr24")
+            except av.error.FFmpegError:
+                pass  # normal hasta que llega el primer cuadro completo
+
+    def _pat(self, t):
+        fin = min(len(t), 3 + ((t[1] & 0x0F) << 8 | t[2]) - 4) if len(t) > 2 else 0
+        for i in range(8, fin - 3, 4):
+            if t[i] or t[i + 1]:
+                self.pid_pmt = (t[i + 2] & 0x1F) << 8 | t[i + 3]
+                return
+
+    def _pmt(self, t):
+        if len(t) < 12:
+            return
+        fin = min(len(t), 3 + ((t[1] & 0x0F) << 8 | t[2]) - 4)
+        i = 12 + ((t[10] & 0x0F) << 8 | t[11])
+        while i + 4 < fin:
+            pid = (t[i + 1] & 0x1F) << 8 | t[i + 2]
+            if t[i] in self.CODECS:
+                if pid != self.pid_video:
+                    self.codec = av.CodecContext.create(self.CODECS[t[i]], "r")
+                    self.codec.thread_count = 1  # más hilos agregan retraso
+                    self.pid_video = pid
+                return
+            i += 5 + ((t[i + 3] & 0x0F) << 8 | t[i + 4])
+
+
 class Imagen:
     """Lee cuadros en un hilo, guarda solo el último y mide los cortes."""
 
@@ -55,39 +112,71 @@ class Imagen:
         self.cuadro = None
         self.numero = 0
         self.ultimo = 0.0
+        self.ultimo_dato = 0.0
+        self.error = ""
         self.activa = True
         self._candado = threading.Lock()
         self._medicion = None
         self.hilo = threading.Thread(target=self._leer, daemon=True)
         self.hilo.start()
 
-    def _abrir(self):
-        if isinstance(self.fuente, int):
-            api = cv2.CAP_DSHOW if sys.platform == "win32" else cv2.CAP_ANY
-            cap = cv2.VideoCapture(self.fuente, api)
-            cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1920)
-            cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 1080)
-            return cap
-        return cv2.VideoCapture(self.fuente, cv2.CAP_FFMPEG, [
-            cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, 5000, cv2.CAP_PROP_READ_TIMEOUT_MSEC, 2000])
+    def _guardar(self, cuadro):
+        ahora = time.monotonic()
+        with self._candado:
+            if self._medicion:
+                self._medicion["cortes"].append(ahora - self._medicion["previo"])
+                self._medicion["previo"] = ahora
+            self.cuadro, self.ultimo = cuadro, ahora
+            self.numero += 1
 
     def _leer(self):
+        leer = self._leer_capturadora if isinstance(self.fuente, int) else self._leer_udp
         while self.activa:
-            cap = self._abrir()
+            try:
+                leer()
+            except Exception as e:  # el hilo nunca debe morir en silencio
+                self.error = f"No se puede recibir el video: {e}"
+                anotar(self.error)
+            if self.activa:
+                time.sleep(1)
+
+    def _leer_udp(self):
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 * 1024 * 1024)
+            try:
+                s.bind(("0.0.0.0", PUERTO))
+            except OSError:
+                self.error = (f"El puerto {PUERTO} está ocupado. Cierra otros visores, VLC "
+                              "o programas de GoPro.")
+                return
+            self.error = ""
+            s.settimeout(0.5)
+            video = VideoTS()
+            while self.activa:
+                try:
+                    datos = s.recv(65535)
+                except socket.timeout:
+                    continue
+                self.ultimo_dato = time.monotonic()
+                for cuadro in video.cuadros(datos):
+                    self._guardar(cuadro)
+
+    def _leer_capturadora(self):
+        import cv2
+        cap = cv2.VideoCapture(self.fuente, cv2.CAP_DSHOW if sys.platform == "win32" else cv2.CAP_ANY)
+        cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1920)
+        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 1080)
+        try:
             while self.activa and cap.isOpened():
                 ok, cuadro = cap.read()
                 if not ok:
                     break
-                ahora = time.monotonic()
-                with self._candado:
-                    if self._medicion:
-                        self._medicion["cortes"].append(ahora - self._medicion["previo"])
-                        self._medicion["previo"] = ahora
-                    self.cuadro, self.ultimo = cuadro, ahora
-                    self.numero += 1
+                self._guardar(cuadro)
+        finally:
             cap.release()
-            if self.activa:
-                time.sleep(0.3)
+
+    def llegan_datos(self):
+        return bool(self.ultimo_dato) and time.monotonic() - self.ultimo_dato < CORTE
 
     def sin_imagen(self):
         return time.monotonic() - self.ultimo if self.ultimo else None
@@ -213,8 +302,7 @@ class Camara:
                     self.pedir("camera/keep_alive")
                 fallos = 0
             except urllib.error.HTTPError as e:
-                if orden:
-                    self.avisar(f"La cámara rechazó «{orden}» (error {e.code})")
+                self.avisar(f"La cámara rechazó {e.url.split('/gopro/')[-1]} (error {e.code})")
             except (OSError, ValueError) as e:
                 if orden in ("grabar", "detener") and self.conectada:
                     self.avisar(f"No se pudo confirmar «{orden}». Mira la pantalla de la cámara.")
@@ -339,8 +427,7 @@ class Ventana(QMainWindow):
         self.grababa = False
         self.proximo_reintento = time.monotonic() + REINTENTO
         self.aviso.connect(self._mostrar_aviso)
-        fuente = f"udp://@:{PUERTO}?overrun_nonfatal=1&fifo_size=50000" if self.usb else capturadora
-        self.imagen = Imagen(fuente)
+        self.imagen = Imagen("udp" if self.usb else capturadora)
         self.camara = Camara(host, self.usb, self.aviso.emit)
         self.reloj = QTimer(self)
         self.reloj.timeout.connect(self.refrescar)
@@ -401,11 +488,11 @@ class Ventana(QMainWindow):
                                      "encendida y en GoPro Connect")
         elif cortada:
             self.pantalla.mensaje = ("Sin imagen, pero la cámara SIGUE GRABANDO" if grabando
-                                     else "Esperando la imagen…")
+                                     else img.error or self._motivo())
         else:
             self.pantalla.mensaje = ""
         ahora = time.monotonic()
-        if not cortada or not cam.conectada:
+        if not cortada or not cam.conectada or img.llegan_datos():
             self.proximo_reintento = ahora + REINTENTO
         elif self.usb and ahora >= self.proximo_reintento:
             self.proximo_reintento = ahora + REINTENTO
@@ -418,6 +505,14 @@ class Ventana(QMainWindow):
         else:
             self.info.setText("Cámara no conectada")
         self.pantalla.update()
+
+    def _motivo(self):
+        if not self.usb:
+            return "Esperando la imagen de la capturadora…"
+        if self.imagen.llegan_datos():
+            return "Llega video de la cámara, preparando la imagen…"
+        return ("Esperando la imagen: no llega video a la PC\n"
+                "Si sigue así, revisa el firewall o el antivirus")
 
     def _resumen(self, m):
         if not m:

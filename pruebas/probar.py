@@ -1,5 +1,5 @@
 """Prueba el visor contra una GoPro simulada (HTTP + MPEG-TS por UDP).
-Necesita además: pip install av numpy.  Uso: QT_QPA_PLATFORM=offscreen python pruebas/probar.py [carpeta_capturas]"""
+Necesita además: pip install numpy.  Uso: QT_QPA_PLATFORM=offscreen python pruebas/probar.py [carpeta_capturas]"""
 import json, sys, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -37,9 +37,11 @@ class H(BaseHTTPRequestHandler):
         self.send_response(cod); self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
 
 def emitir():
-    out = av.open(f"udp://127.0.0.1:{visor.PUERTO}?pkt_size=1316", "w", format="mpegts")
+    out = av.open(f"udp://127.0.0.1:{visor.PUERTO}?pkt_size=1316", "w", format="mpegts",
+                  options={"max_interleave_delta": "1", "flush_packets": "1"})
     s = out.add_stream("libx264", rate=30); s.width, s.height, s.pix_fmt = 1280, 720, "yuv420p"
     s.options = {"preset": "ultrafast", "tune": "zerolatency", "g": "15"}
+    out.add_stream("aac", rate=48000)  # pista de audio declarada, sin datos
     y, x = np.mgrid[0:720, 0:1280]; base = np.dstack([x // 6, y // 4, 90 + 0 * x]).astype(np.uint8); n = 0
     while True:
         time.sleep(1 / 30); n += 1
@@ -82,6 +84,12 @@ S["caida"] = True
 ver("detecta cámara desconectada", lambda: not v.camara.conectada, 15)
 S["caida"] = False; S["stream"] = False
 ver("reconecta y recupera imagen", lambda: v.camara.conectada and viva(), 20)
+t = visor.VideoTS()
+for basura in (b"", b"x" * 188, b"\x47" + b"\xff" * 187, b"\x47\x40\0\x10" + b"\xff" * 184, b"\x47\x40\0\x30\xb7" + b"\0" * 183):
+    list(t.cuadros(basura))
+otra = visor.Imagen("udp")
+ver("avisa si el puerto está ocupado", lambda: "ocupado" in otra.error)
+otra.cerrar()
 v.close()
 ver("cierra y apaga el stream", lambda: not S["stream"])
 print("FALLAS:", fallas); sys.stdout.flush()
