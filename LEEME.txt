@@ -1,0 +1,22 @@
+VISOR GOPRO HERO10 (Windows, por USB)
+
+INSTALAR (una vez)
+1. Instala Python desde python.org.
+2. Copia esta carpeta a la PC y abre INSTALAR.bat.
+
+USAR
+1. En la cámara: Preferencias > Conexiones > Conexión USB > GoPro Connect.
+2. Conéctala con un cable USB-C de datos y enciéndela.
+3. Abre ABRIR.bat y escribe los 3 últimos dígitos del número de serie.
+4. Si Windows pregunta por el firewall, permite el acceso a Python.
+
+TECLAS
+Espacio: grabar o detener    V: guía 9:16, 4:5, 1:1    C: cuadrícula
+F: pantalla completa         Esc: salir de pantalla completa
+
+Al detener, aparece RESULTADO: dice si la imagen siguió durante la grabación.
+También queda en registro.txt.
+
+OTRAS OPCIONES (desde una terminal en esta carpeta)
+ABRIR.bat --cambiar-serie      usar otra cámara
+ABRIR.bat --capturadora 0      imagen por capturadora HDMI (sin probar con equipo real)
